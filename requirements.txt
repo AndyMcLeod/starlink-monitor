@@ -1,5 +1,8 @@
 grpcio>=1.60.0
 grpcio-tools>=1.60.0
+# Live schema check against the dish on connect (gRPC server reflection). Without it
+# the app runs and falls back to comparing the firmware version string.
+grpcio-reflection>=1.60.0
 pyserial>=3.5
 
 # Optional — only needed for the detail window's "Likely satellite" TLE estimate

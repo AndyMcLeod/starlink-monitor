@@ -81,6 +81,8 @@ def build(console=False, onedir=False):
            # native/lazy deps PyInstaller can miss without a nudge
            "--collect-submodules", "grpc",
            "--collect-data", "grpc",
+           # live schema check (imported lazily inside verify_schema)
+           "--collect-submodules", "grpc_reflection",
            "--collect-all", "sgp4",
            "--collect-all", "PIL",
            # pkg_resources/setuptools get dragged in by metadata collection but

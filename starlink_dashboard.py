@@ -1,7 +1,7 @@
 """
 Starlink Dish Monitoring Dashboard
 Connects to the dish gRPC API at 192.168.100.1:9200 (standard gRPC/HTTP2).
-Requires: pip install grpcio grpcio-tools pyserial
+Requires: pip install grpcio grpcio-tools grpcio-reflection pyserial
 """
 
 import os
@@ -21,19 +21,34 @@ from pathlib import Path
 
 DISH_HOST = "192.168.100.1:9200"
 
-# Firmware the protobuf field numbers were reverse-engineered/verified against.
-# On a mismatch the dashboard keeps running but flags it in the Dish Info panel,
-# since a different firmware could shift field numbers and skew readings.
-# The proto below is now transcribed from the dish's own gRPC SERVER REFLECTION on
-# this build (authoritative), not reverse-engineered - so field numbers are exact.
-# On a firmware mismatch the dashboard keeps running but flags it in the Dish Info
-# panel; if the schema ever shifts, re-dump it from reflection.
-KNOWN_FIRMWARE = "2026.08.10.cr84226"
+# Firmware the proto below was transcribed from (the dish's own gRPC SERVER
+# REFLECTION on a Starlink Mini, hardware mini1_pez_proto1). Field numbers are exact
+# for this build.
+#
+# The version string is now only a FALLBACK. On every (re)connect the dashboard asks
+# the dish for its live schema by reflection and checks each field it reads - number,
+# name, type - against PROTO_SRC (see verify_schema). A firmware bump that moves
+# nothing shows "verified live"; one that moves a field names it. Only when
+# reflection is unavailable does the panel fall back to comparing this string.
+KNOWN_FIRMWARE = "2026.11.18.mr91617.1"
 
 POLL_INTERVAL = 2    # seconds between live polls
 HISTORY_LEN  = 600   # sparkline sample buffer; 600 pts × 2 s = 20 min
 HIST_POINTS  = 600   # throughput history deque; 600 pts × 2 s = 20 min
 BOXCAR_N     = 100   # throughput mean = moving boxcar over the last 100 samples
+
+# Slower side requests, each on its own clock inside the poll loop. A request the
+# dish refuses (PERMISSION_DENIED / UNIMPLEMENTED) is not asked again until the
+# next reconnect.
+HISTORY_EVERY = 10   # s: get_history -> power draw + outage list
+MAP_EVERY     = 60   # s: dish_get_obstruction_map (~60 KB)
+DIAG_EVERY    = 60   # s: get_diagnostics -> hardware self-test
+
+# Outage timestamps in get_history are GPS-epoch nanoseconds (the event log beside
+# them is Unix time; the two differ by exactly the leap-second count). Verified live:
+# the same boot outage reads 18.000 s apart in the two clocks.
+GPS_EPOCH_UNIX = 315964800   # 1980-01-06T00:00:00Z
+GPS_LEAP_S     = 18          # GPS - UTC since 2017-01-01
 
 GPS_PORT = "COM10"
 GPS_BAUD = 9600
@@ -88,12 +103,12 @@ service Device {
 }
 
 // ---------------------------------------------------------------------------
-// The definitions below come from the dish's own gRPC SERVER REFLECTION on
-// firmware 2026.08.10.cr84226 - the authoritative schema, not reverse-engineered
-// guesses. This corrects several fields the old wire-decode had wrong:
-// obstruction_stats was actually reading gps_stats; the "SNR" was tilt_angle_deg;
-// pop_ping_drop_rate and the ready-state bits were off; the "per-sector map" was
-// initialization_duration_seconds. Only the subset the app uses is transcribed.
+// Transcribed from the dish's own gRPC SERVER REFLECTION on firmware
+// 2026.11.18.mr91617.1 (Starlink Mini, hardware mini1_pez_proto1) - the
+// authoritative schema. Only the subset the app reads is here. Field names and
+// numbers match the dish exactly, so verify_schema() can check them live.
+// Enum TYPE names are local (the dish spreads some across other packages); only
+// value names/numbers matter on the wire, and those match.
 // ---------------------------------------------------------------------------
 
 message DeviceInfo {
@@ -101,47 +116,162 @@ message DeviceInfo {
     string hardware_version = 2;
     string software_version = 3;
     string country_code = 4;
+    int32  utc_offset_s = 5;
     bool   software_partitions_equal = 6;
+    int32  bootcount = 8;
 }
 
 message DeviceState {
     uint64 uptime_s = 1;
 }
 
-// Real obstruction stats (status field 1004). fraction_obstructed is the 0-1
-// obstruction fraction; there is no "event count" field.
+enum AttitudeEstimationState {
+    FILTER_RESET = 0;
+    FILTER_UNCONVERGED = 1;
+    FILTER_CONVERGED = 2;
+    FILTER_FAULTED = 3;
+    FILTER_INVALID = 4;
+}
+
+enum HasActuators {
+    HAS_ACTUATORS_UNKNOWN = 0;
+    HAS_ACTUATORS_YES = 1;
+    HAS_ACTUATORS_NO = 2;      // fixed panel (Mini, Standard): beam steers electronically
+}
+
+enum SoftwareUpdateState {
+    SOFTWARE_UPDATE_STATE_UNKNOWN = 0;
+    IDLE = 1;
+    FETCHING = 2;
+    PRE_CHECK = 3;
+    WRITING = 4;
+    POST_CHECK = 5;
+    REBOOT_REQUIRED = 6;
+    DISABLED = 7;
+    FAULTED = 8;
+}
+
+enum UserMobilityClass {
+    STATIONARY = 0;
+    NOMADIC = 1;
+    MOBILE = 2;
+}
+
+enum UserClassOfService {
+    UNKNOWN_USER_CLASS_OF_SERVICE = 0;
+    CONSUMER = 1;
+    BUSINESS = 2;
+    BUSINESS_PLUS = 3;
+    COMMERCIAL_AVIATION = 4;
+}
+
+enum UtDisablementCode {      // dish package: SpaceX.API.Satellites.Network
+    UNKNOWN_STATE = 0;
+    OKAY = 1;
+    NO_ACTIVE_ACCOUNT = 2;
+    TOO_FAR_FROM_SERVICE_ADDRESS = 3;
+    IN_OCEAN = 4;
+    BLOCKED_COUNTRY = 6;
+    DATA_OVERAGE_SANDBOX_POLICY = 7;
+    CELL_IS_DISABLED = 8;
+    ROAM_RESTRICTED = 10;
+    UNKNOWN_LOCATION = 11;
+    ACCOUNT_DISABLED = 12;
+    UNSUPPORTED_VERSION = 13;
+    MOVING_TOO_FAST_FOR_POLICY = 14;
+    UNDER_AVIATION_FLYOVER_LIMITS = 15;
+    BLOCKED_AREA = 16;
+    OUTSIDE_HOME_REGION = 17;
+}
+
+enum RateLimitReason {        // dish package: SpaceX.API.Telemetron.Public.Integrations
+    UNKNOWN = 0;
+    NO_LIMIT = 1;
+    POLICY_LIMIT = 2;
+    USER_CUSTOM_LIMIT = 3;
+    OVERAGE_LIMIT = 5;
+    LOW_SPEED_POLICY_LIMIT = 6;
+}
+
+enum ObstructionMapReferenceFrame {
+    FRAME_UNKNOWN = 0;
+    FRAME_EARTH = 1;
+    FRAME_UT = 2;             // the dish's own frame: center = panel normal
+}
+
+// Obstruction stats (status field 1004). fraction_obstructed is the 0-1 fraction.
 message DishObstructionStats {
     float  fraction_obstructed = 1;
     float  valid_s = 4;
     bool   currently_obstructed = 5;
     float  avg_prolonged_obstruction_duration_s = 6;
+    float  avg_prolonged_obstruction_interval_s = 7;
+    bool   avg_prolonged_obstruction_valid = 8;
     float  time_obstructed = 9;
     uint32 patches_valid = 10;
+    bool   map_valid = 11;
 }
 
-// GPS fix status (status field 1015). No lat/lon here - position is gated behind
-// the get_location request, which returns PERMISSION_DENIED unless enabled.
+// Active alerts (status field 1005). Every flag the dish defines on this build.
+message DishAlerts {
+    bool motors_stuck = 1;
+    bool thermal_shutdown = 2;
+    bool thermal_throttle = 3;
+    bool unexpected_location = 4;
+    bool mast_not_near_vertical = 5;
+    bool slow_ethernet_speeds = 6;
+    bool install_pending = 8;
+    bool is_heating = 9;
+    bool power_supply_thermal_throttle = 10;
+    bool is_power_save_idle = 11;
+    bool dbf_telem_stale = 14;
+    bool low_motor_current = 16;
+    bool lower_signal_than_predicted = 17;
+    bool slow_ethernet_speeds_100 = 18;
+    bool obstruction_map_reset = 19;
+    bool dish_water_detected = 20;
+    bool router_water_detected = 21;
+    bool upsu_router_port_slow = 22;
+    bool no_ethernet_link = 23;
+}
+
+// An outage: the current one (status 1014, absent when the link is up) and the
+// list in get_history. start_timestamp_ns is GPS-epoch nanoseconds.
+message DishOutage {
+    enum Cause {
+        UNKNOWN = 0;
+        BOOTING = 1;
+        STOWED = 2;
+        THERMAL_SHUTDOWN = 3;
+        NO_SCHEDULE = 4;
+        NO_SATS = 5;
+        OBSTRUCTED = 6;
+        NO_DOWNLINK = 7;
+        NO_PINGS = 8;
+        ACTUATOR_ACTIVITY = 9;
+        CABLE_TEST = 10;
+        SLEEPING = 11;
+        SKY_SEARCH = 13;
+        INHIBIT_RF = 14;
+    }
+    Cause  cause = 1;
+    int64  start_timestamp_ns = 2;
+    uint64 duration_ns = 3;
+    bool   did_switch = 4;
+}
+
+// GPS fix status (status field 1015). Position itself needs get_location, which
+// this dish refuses ("Disabled due to policy").
 message DishGpsStats {
     bool   gps_valid = 1;
     uint32 gps_sats = 2;
     bool   no_sats_after_ttff = 3;
     bool   inhibit_gps = 4;
-    int32  pnt_filter_convergence_state = 5;   // AttitudeEstimationState enum
+    AttitudeEstimationState pnt_filter_convergence_state = 5;
 }
 
-// Pointing / alignment (status field 1027). tilt_angle_deg is what the app used
-// to mislabel as "SNR". boresight_* here mirror the top-level 1011/1012.
-message AlignmentStats {
-    float tilt_angle_deg = 3;
-    float boresight_azimuth_deg = 4;
-    float boresight_elevation_deg = 5;
-    float attitude_uncertainty_deg = 7;
-    float desired_boresight_azimuth_deg = 8;
-    float desired_boresight_elevation_deg = 9;
-}
-
-// Subsystem bring-up flags (status field 1019). The old guessed proto had these
-// bit numbers off by one (cady was 2, should be 1, ...).
+// Subsystem bring-up flags (status field 1019). Undocumented. On the Mini, cady
+// stays false while the link is up, so false is not by itself a fault.
 message DishReadyStates {
     bool cady = 1;
     bool scp  = 2;
@@ -151,63 +281,186 @@ message DishReadyStates {
     bool rf   = 6;
 }
 
-// Dish orientation quaternion (status field 1049).
-message Quaternion {
-    float q_scalar = 1;
-    float q_x = 2;
-    float q_y = 3;
-    float q_z = 4;
+message SoftwareUpdateStats {
+    SoftwareUpdateState software_update_state = 1;
+    float software_update_progress = 2;      // 0-1
+    bool  update_requires_reboot = 3;
+    int64 reboot_scheduled_utc_time = 4;
 }
 
-// Authoritative field numbers (from dish gRPC reflection, fw 2026.08.10.cr84226).
+// Pointing (status field 1027). tilt_angle_deg is the panel's tilt from vertical,
+// measured by the dish. boresight_* = where the panel FACES (on a fixed panel
+// that is not where the beam points). desired_* = where the dish would like to face.
+message AlignmentStats {
+    HasActuators has_actuators = 1;
+    float tilt_angle_deg = 3;
+    float boresight_azimuth_deg = 4;
+    float boresight_elevation_deg = 5;
+    AttitudeEstimationState attitude_estimation_state = 6;
+    float attitude_uncertainty_deg = 7;
+    float desired_boresight_azimuth_deg = 8;
+    float desired_boresight_elevation_deg = 9;
+}
+
+// Dish settings (status field 2000; also dish_get_config). Read-only here.
+message DishConfig {
+    enum SnowMeltMode {
+        AUTO = 0;
+        ALWAYS_ON = 1;
+        ALWAYS_OFF = 2;
+    }
+    SnowMeltMode snow_melt_mode = 1;
+    uint32 power_save_start_minutes = 4;
+    uint32 power_save_duration_minutes = 5;
+    bool   power_save_mode = 6;
+    bool   swupdate_three_day_deferral_enabled = 7;
+    uint32 swupdate_reboot_hour = 9;
+    bool   loss_of_ext_power_auto_off_enabled = 10;
+    bool   no_burst_auto_off_enabled = 11;
+    uint32 loss_of_ext_power_auto_off_timeout_seconds = 12;
+    uint32 no_burst_auto_off_timeout_seconds = 13;
+}
+
+message DishBatteryStats {
+    uint32 state_of_charge = 1;
+    bool   is_charging = 2;
+    bool   battery_attached = 4;
+    float  power_w = 5;
+    uint32 time_to_charge_minutes = 6;
+    uint32 time_to_empty_minutes = 7;
+    float  temperature_c = 8;
+}
+
+message DishUsbcStats {
+    float power_w = 1;
+    float max_power_w = 2;
+    bool  source_detected = 3;
+    bool  sink_detected = 4;
+}
+
+message PowerSourceStats {
+    enum PowerSource {        // dish: Telemetron...UserPowerSource.AutoEnum
+        unknown = 0;
+        usbc = 1;
+        battery = 2;
+        usbc_and_battery = 3;
+    }
+    DishBatteryStats battery_stats = 2;
+    DishUsbcStats    usbc_stats = 3;
+    PowerSource      power_source = 4;
+}
+
+// Authoritative field numbers (dish gRPC reflection, fw 2026.11.18.mr91617.1).
 message DishGetStatusResponse {
     DeviceInfo  device_info  = 1;
     DeviceState device_state = 2;
 
     float pop_ping_drop_rate      = 1003;
+    DishObstructionStats obstruction_stats = 1004;
+    DishAlerts  alerts            = 1005;
     float downlink_throughput_bps = 1007;
     float uplink_throughput_bps   = 1008;
     float pop_ping_latency_ms     = 1009;
+    bool  stow_requested          = 1010;
 
-    DishObstructionStats obstruction_stats = 1004;
-    DishGpsStats         gps_stats         = 1015;
-
-    // 1011 = azimuth (~178 deg, due south), 1012 = elevation (~76 deg). Confirmed by
-    // reflection and by sky geometry (boresight lands ~1 deg from a live satellite).
+    // Where the panel faces. Azimuth comes back in -180..180 (e.g. -58 = 302 deg).
     float boresight_azimuth_deg   = 1011;
     float boresight_elevation_deg = 1012;
 
-    int32 eth_speed_mbps           = 1016;
-    bool  is_snr_above_noise_floor = 1018;   // numeric SNR is deprecated; this is the flag
-    bool  is_snr_persistently_low  = 1022;
-
-    DishReadyStates ready_states        = 1019;
-    AlignmentStats  alignment_stats     = 1027;
-    Quaternion      ned2dish_quaternion = 1049;
-
-    repeated string connected_routers   = 1040;
+    DishOutage   outage           = 1014;   // present only during an outage
+    DishGpsStats gps_stats        = 1015;
+    int32 eth_speed_mbps          = 1016;
+    UserMobilityClass mobility_class = 1017;
+    bool  is_snr_above_noise_floor = 1018;  // numeric SNR is gone; see signal_quality
+    DishReadyStates ready_states  = 1019;
+    UserClassOfService class_of_service = 1020;
+    SoftwareUpdateState software_update_state = 1021;
+    bool  is_snr_persistently_low = 1022;
+    HasActuators has_actuators    = 1023;
+    UtDisablementCode disablement_code = 1024;
+    SoftwareUpdateStats software_update_stats = 1026;
+    AlignmentStats alignment_stats = 1027;
+    bool  is_cell_disabled        = 1029;
+    bool  swupdate_reboot_ready   = 1030;
+    int32 seconds_until_swupdate_reboot_possible = 1031;
+    repeated string connected_routers = 1040;
+    bool  is_moving_fast_persisted = 1042;
+    RateLimitReason dl_bandwidth_restricted_reason = 1044;
+    RateLimitReason ul_bandwidth_restricted_reason = 1045;
+    bool  treat_as_metered        = 1056;
+    float signal_quality          = 1057;   // 0-1; new numeric signal metric
+    PowerSourceStats power_source_stats = 1059;
+    DishConfig config             = 2000;
 }
 
 message DishGetHistoryResponse {
+    // Ring buffers, 1 Hz: sample k lives at index k % len. `current` counts every
+    // sample written since boot; ring_ordered() turns a buffer into oldest->newest.
     uint64 current = 1;
-    // Packed float arrays - 900 s of 1 Hz history.
-    repeated float pop_ping_drop_rate      = 1001 [packed=true];
-    repeated float pop_ping_latency_ms     = 1002 [packed=true];
-    repeated float downlink_throughput_bps = 1003 [packed=true];
-    repeated float uplink_throughput_bps   = 1004 [packed=true];
-    // Field 1010 is power_in (watts, ~50-110), NOT snr - so it is never seeded into
-    // any SNR series.
-    repeated float power_in                = 1010 [packed=true];
+    repeated float pop_ping_drop_rate      = 1001;
+    repeated float pop_ping_latency_ms     = 1002;
+    repeated float downlink_throughput_bps = 1003;
+    repeated float uplink_throughput_bps   = 1004;
+    repeated DishOutage outages            = 1009;
+    repeated float power_in                = 1010;   // watts drawn by the dish
+}
+
+// Obstruction map: num_rows x num_cols cells, row-major. snr per cell: -1 = no
+// data yet, 1 = clear, 0..0.9 = obstructed (lower = worse). In FRAME_UT the
+// center is the panel normal and the edge is max_theta_deg off-axis.
+message DishGetObstructionMapResponse {
+    uint32 num_rows = 1;
+    uint32 num_cols = 2;
+    repeated float snr = 3;
+    float  max_theta_deg = 5;
+    ObstructionMapReferenceFrame map_reference_frame = 6;
+}
+
+message DishGetDiagnosticsResponse {
+    enum TestResult {
+        NO_RESULT = 0;
+        PASSED = 1;
+        FAILED = 2;
+    }
+    enum TestResultCode {
+        GENERAL = 0;
+        BOOT_UP = 1;
+        CPU_VOLTAGE = 2;
+        DBF_AAP_CS = 3;
+        DBF_NUM_FEMS = 4;
+        DBF_READ_ERRORS = 5;
+        DBF_T_DIE_0 = 6;
+        DBF_T_DIE_1 = 7;
+        DBF_T_DIE_0_VALID = 8;
+        DBF_T_DIE_1_VALID = 9;
+        ETH_PRIME = 10;
+        EIRP = 11;
+        FEM_CUT = 12;
+        FUSE_AVS = 13;
+        GPS = 14;
+        IMU = 15;
+        PHY = 16;
+        SCP_ERROR = 17;
+        TEMPERATURE = 18;
+        VTSENS = 19;
+        PERIPHERAL = 20;
+    }
+    TestResult hardware_self_test = 7;
+    repeated TestResultCode hardware_self_test_codes = 11;
 }
 
 message GetStatusRequest {}
-message DishGetHistoryRequest {}
+message GetHistoryRequest {}
+message DishGetObstructionMapRequest {}
+message GetDiagnosticsRequest {}
 
 message Request {
     uint64 id = 1;
     oneof request {
         GetStatusRequest get_status = 1004;
-        DishGetHistoryRequest get_history = 1007;
+        GetHistoryRequest get_history = 1007;
+        DishGetObstructionMapRequest dish_get_obstruction_map = 2008;
+        GetDiagnosticsRequest get_diagnostics = 6000;
     }
 }
 
@@ -216,6 +469,8 @@ message Response {
     oneof response {
         DishGetStatusResponse dish_get_status = 2004;
         DishGetHistoryResponse dish_get_history = 2006;
+        DishGetObstructionMapResponse dish_get_obstruction_map = 2008;
+        DishGetDiagnosticsResponse dish_get_diagnostics = 6001;
     }
 }
 """
@@ -243,7 +498,7 @@ def ensure_proto_compiled():
 
 
 # ---------------------------------------------------------------------------
-# Starlink client  (gRPC-Web over HTTP/1.1)
+# Starlink client  (standard gRPC over HTTP/2)
 # ---------------------------------------------------------------------------
 
 class StarlinkClient:
@@ -254,22 +509,199 @@ class StarlinkClient:
         ensure_proto_compiled()
         self.pb2 = importlib.import_module("starlink_pb2")
         self.pb2_grpc = importlib.import_module("starlink_pb2_grpc")
-        channel = grpc.insecure_channel(DISH_HOST)
-        self.stub = self.pb2_grpc.DeviceStub(channel)
+        self.channel = grpc.insecure_channel(DISH_HOST)
+        self.stub = self.pb2_grpc.DeviceStub(self.channel)
+
+    def _ask(self, name, timeout):
+        req = self.pb2.Request()
+        getattr(req, name).SetInParent()
+        resp = self.stub.Handle(req, timeout=timeout)
+        which = resp.WhichOneof("response")
+        if which is None:
+            raise RuntimeError(f"{name}: dish sent an empty response")
+        return getattr(resp, which)
 
     def get_status(self):
-        req = self.pb2.Request()
-        req.get_status.CopyFrom(self.pb2.GetStatusRequest())
-        return self.stub.Handle(req, timeout=5).dish_get_status
+        return self._ask("get_status", 5)
 
     def get_history(self):
-        req = self.pb2.Request()
-        req.get_history.CopyFrom(self.pb2.DishGetHistoryRequest())
-        return self.stub.Handle(req, timeout=10).dish_get_history
+        return self._ask("get_history", 10)
+
+    def get_obstruction_map(self):
+        return self._ask("dish_get_obstruction_map", 10)
+
+    def get_diagnostics(self):
+        return self._ask("get_diagnostics", 5)
+
+
+def is_refusal(exc):
+    """True for a gRPC error meaning 'this dish will not answer that request'
+    (as opposed to a dropped link), so the caller can stop asking."""
+    try:
+        import grpc
+        return exc.code() in (grpc.StatusCode.PERMISSION_DENIED,
+                              grpc.StatusCode.UNIMPLEMENTED)
+    except Exception:
+        return False
+
+
+def enum_name(msg, field):
+    """Name of an enum field's current value (e.g. 'HAS_ACTUATORS_NO'), or its
+    number as text if this build of the proto does not know that value."""
+    fd = msg.DESCRIPTOR.fields_by_name[field]
+    num = getattr(msg, field)
+    v = fd.enum_type.values_by_number.get(num)
+    return v.name if v is not None else str(num)
+
+
+def ring_ordered(buf, current):
+    """A get_history ring buffer as a list ordered oldest -> newest.
+
+    The dish writes sample k at index k % len(buf); `current` counts every sample
+    written since boot. Before the buffer has wrapped only the first `current`
+    entries are real (the rest are left-over zeros)."""
+    vals = list(buf)
+    n = len(vals)
+    if n == 0 or current <= 0:
+        return []
+    if current < n:
+        return vals[:current]
+    k = current % n
+    return vals[k:] + vals[:k]
+
+
+def angle_between(az1, el1, az2, el2):
+    """Great-circle angle (deg) between two sky directions given as az/el."""
+    a1, e1, a2, e2 = map(math.radians, (az1, el1, az2, el2))
+    c = (math.sin(e1) * math.sin(e2) +
+         math.cos(e1) * math.cos(e2) * math.cos(a1 - a2))
+    return math.degrees(math.acos(max(-1.0, min(1.0, c))))
 
 
 # ---------------------------------------------------------------------------
-# Colour palette + font scale
+# Live schema check (gRPC server reflection)
+# ---------------------------------------------------------------------------
+# The dish answers grpc.reflection, so instead of trusting a firmware string the
+# app asks the dish for its schema on every (re)connect and checks every field it
+# reads: same number, same name, same wire type, same repeated-ness - walking from
+# Request/Response down through each message the app uses. A firmware bump that
+# moves nothing reads "verified live"; one that moves a field names it.
+
+def fetch_dish_schema(channel, timeout=10):
+    """DescriptorPool holding the dish's own definitions of the Device service and
+    every file it depends on, fetched by reflection. Raises if unavailable."""
+    from google.protobuf import descriptor_pb2, descriptor_pool
+    from grpc_reflection.v1alpha import reflection_pb2, reflection_pb2_grpc
+    stub = reflection_pb2_grpc.ServerReflectionStub(channel)
+    files = {}
+
+    def ask(**kw):
+        req = reflection_pb2.ServerReflectionRequest(**kw)
+        call = stub.ServerReflectionInfo(iter([req]), timeout=timeout)
+        try:
+            resp = next(call)
+        finally:
+            call.cancel()        # one answer per stream; never leave one open
+        if resp.HasField("error_response"):
+            raise RuntimeError(resp.error_response.error_message)
+        for raw in resp.file_descriptor_response.file_descriptor_proto:
+            fdp = descriptor_pb2.FileDescriptorProto.FromString(raw)
+            files.setdefault(fdp.name, fdp)
+
+    ask(file_containing_symbol="SpaceX.API.Device.Device")
+    tried = set()
+    while True:
+        missing = {d for f in list(files.values()) for d in f.dependency if d not in files}
+        if not missing:
+            break
+        if missing <= tried:
+            raise RuntimeError(f"dish did not return {sorted(missing)[0]}")
+        for d in missing - tried:
+            tried.add(d)
+            ask(file_by_filename=d)
+
+    pool = descriptor_pool.DescriptorPool()
+    added = set()
+
+    def add(name):
+        if name in added:
+            return
+        added.add(name)
+        for dep in files[name].dependency:
+            add(dep)
+        pool.Add(files[name])
+
+    for name in files:
+        add(name)
+    return pool
+
+
+def compare_schema(ours, dish):
+    """Walk `ours` (a message descriptor from PROTO_SRC) against the dish's message
+    in the same position. Returns (fields_checked, [problem, ...])."""
+    from google.protobuf.descriptor import FieldDescriptor as FD
+    varint32 = {FD.TYPE_INT32, FD.TYPE_ENUM}   # enum <-> int32 decode the same
+
+    def kind(f):
+        return "int32/enum" if f.type in varint32 else f.type
+
+    def repeated(f):
+        return f.is_repeated if hasattr(f, "is_repeated") else f.label == FD.LABEL_REPEATED
+
+    checked, problems, seen = 0, [], set()
+
+    def walk(o, d, path):
+        nonlocal checked
+        if (o.full_name, d.full_name) in seen:
+            return
+        seen.add((o.full_name, d.full_name))
+        for f in o.fields:
+            where = f"{path}.{f.name}"
+            df = d.fields_by_number.get(f.number)
+            if df is None:
+                problems.append(f"{where} (#{f.number}) no longer exists")
+                continue
+            if df.name != f.name:
+                problems.append(f"{where} (#{f.number}) is now '{df.name}'")
+                continue
+            if kind(f) != kind(df) or repeated(f) != repeated(df):
+                problems.append(f"{where} (#{f.number}) changed type")
+                continue
+            checked += 1
+            if f.type == FD.TYPE_MESSAGE:
+                walk(f.message_type, df.message_type, where)
+            elif f.type == FD.TYPE_ENUM and df.type == FD.TYPE_ENUM:
+                for v in f.enum_type.values:
+                    dv = df.enum_type.values_by_name.get(v.name)
+                    if dv is not None and dv.number != v.number:
+                        problems.append(f"{where}: {v.name} is now {dv.number}")
+
+    walk(ours, dish, ours.name)
+    return checked, problems
+
+
+def verify_schema(client):
+    """('ok', n_fields) | ('bad', [problems]) | ('na', reason)."""
+    try:
+        import grpc_reflection  # noqa: F401  (grpcio-reflection package)
+    except ImportError:
+        return ("na", "grpcio-reflection not installed")
+    try:
+        pool = fetch_dish_schema(client.channel)
+    except Exception as e:
+        return ("na", f"reflection failed: {str(e)[:60]}")
+    total, problems = 0, []
+    for root in ("Request", "Response"):
+        ours = client.pb2.DESCRIPTOR.message_types_by_name[root]
+        dish = pool.FindMessageTypeByName("SpaceX.API.Device." + root)
+        n, p = compare_schema(ours, dish)
+        total += n
+        problems += p
+    return ("bad", problems) if problems else ("ok", total)
+
+
+# ---------------------------------------------------------------------------
+# Color palette + font scale
 # ---------------------------------------------------------------------------
 
 BG = "#0d1117"
@@ -498,7 +930,7 @@ def make_card(parent, title, colspan=1, rowspan=1):
 
 
 class MetricCard:
-    """Big number + unit + optional colour threshold + sparkline."""
+    """Big number + unit + optional color threshold + sparkline."""
     def __init__(self, parent, title, unit="", fmt="{:.1f}",
                  low_good=False, warn=None, crit=None, spark_color=BLUE,
                  spark_y_init=None):
@@ -556,12 +988,12 @@ class StatusPanel:
     def __init__(self, parent):
         self.frame = make_card(parent, "Status")
         self.rows = {}
-        for key in ["Obstructed", "Obstruction", "GPS Fix", "Ethernet",
-                    "Elevation", "Azimuth", "Signal", "Uptime", "Firmware"]:
+        for key in ["Obstructed", "Obstruction", "Signal", "Alerts", "Boresight",
+                    "Pointing", "Power", "GPS Fix", "Ethernet", "Uptime", "Firmware"]:
             row = tk.Frame(self.frame, bg=CARD)
             row.pack(fill="x", padx=8, pady=1)
             tk.Label(row, text=f"{key}:", bg=CARD, fg=DIM,
-                     font=F_KEY, width=14, anchor="w").pack(side="left")
+                     font=F_KEY, width=13, anchor="w").pack(side="left")
             var = tk.StringVar(value="--")
             e = copyable_label(row, var)
             e.pack(side="left", fill="x", expand=True)
@@ -580,9 +1012,11 @@ class InfoPanel:
         self.frame = make_card(parent, "Dish Info")
         self.rows = {}
         self._entries = {}
-        for key in ["ID", "Hardware", "Firmware", "Uptime", "Usage", "Tilt"]:
+        self._schema = None   # verify_schema() result for the current connection
+        for key in ["ID", "Hardware", "Firmware", "Schema", "Update", "Self-test",
+                    "Uptime", "Usage", "Tilt"]:
             row = tk.Frame(self.frame, bg=CARD)
-            row.pack(fill="x", padx=8, pady=1)
+            row.pack(fill="x", padx=8, pady=0)
             tk.Label(row, text=f"{key}:", bg=CARD, fg=DIM,
                      font=F_KEY, width=10, anchor="w").pack(side="left")
             var = tk.StringVar(value="--")
@@ -596,22 +1030,47 @@ class InfoPanel:
                  font=F_TINY, anchor="w", wraplength=250,
                  justify="left").pack(fill="x", padx=8, pady=(2, 4))
 
-    def set(self, key, value):
+    def set(self, key, value, color=None):
         if key in self.rows:
             self.rows[key].set(str(value))
+            if color:
+                self._entries[key].configure(fg=color)
+
+    def set_schema(self, result):
+        """Show the live schema check (see verify_schema); None = not run yet."""
+        self._schema = result
+        if result is None:
+            self.set("Schema", "checking…", DIM)
+        elif result[0] == "ok":
+            self.set("Schema", f"{result[1]} fields match dish", GREEN)
+        elif result[0] == "bad":
+            self.set("Schema", f"{len(result[1])} field(s) moved", ORANGE)
+        else:
+            self.set("Schema", f"not checked ({result[1]})", DIM)
 
     def set_firmware(self, version, known):
-        """Set the firmware value and flag a mismatch against the verified build."""
+        """Set the firmware value. Its color and warning follow the live schema
+        check when it ran; the KNOWN_FIRMWARE string is only the fallback."""
         self.rows["Firmware"].set(version or "--")
-        if version == known:
-            self._entries["Firmware"].configure(fg=GREEN)
-            self._fw_alert_var.set("")
+        sch = self._schema
+        if sch and sch[0] == "ok":
+            color, alert = GREEN, ""
+        elif sch and sch[0] == "bad":
+            probs = sch[1]
+            more = f" (+{len(probs) - 2} more)" if len(probs) > 2 else ""
+            color = ORANGE
+            alert = ("⚠ This firmware moved fields the dashboard reads: "
+                     + "; ".join(probs[:2]) + more
+                     + ". Those readings may be wrong; the dashboard keeps running.")
+        elif version == known:
+            color, alert = GREEN, ""
         else:
-            self._entries["Firmware"].configure(fg=ORANGE)
-            self._fw_alert_var.set(
-                f"⚠ Firmware differs from verified {known}. "
-                "Readings may be inaccurate if field numbers changed; "
-                "dashboard continues running.")
+            color = ORANGE
+            alert = (f"⚠ Firmware differs from {known} and the live schema check "
+                     "did not run. Readings may be off if field numbers changed; "
+                     "the dashboard keeps running.")
+        self._entries["Firmware"].configure(fg=color)
+        self._fw_alert_var.set(alert)
 
 
 class StatusBar:
@@ -663,8 +1122,11 @@ class ReadyStatesPanel:
 
     def __init__(self, parent):
         self.frame = make_card(parent, "Ready States")
+        # Not "all green = operational": a Mini passes traffic with CADY off, so a
+        # flag that is off while the link is up is shown gray, not as a fault.
         tk.Label(self.frame,
-                 text="Dish subsystem bring-up — all green = fully operational",
+                 text="Bring-up flags (undocumented). Gray = off while the link "
+                      "is up; red = off with it down.",
                  bg=CARD, fg=DIM, font=F_TINY, anchor="w",
                  wraplength=260, justify="left").pack(fill="x", padx=8, pady=(0, 4))
         self._rows = {}
@@ -682,28 +1144,33 @@ class ReadyStatesPanel:
             status.pack(side="right")
             self._rows[attr] = (dot, status)
 
-    def update(self, ready_states_msg):
+    def update(self, ready_states_msg, link_up=False):
         for attr, _, _ in self._FLAGS:
             ok = getattr(ready_states_msg, attr, False)
             dot, status = self._rows[attr]
-            dot.configure(fg=GREEN if ok else RED)
-            status.configure(text="Ready" if ok else "Down",
-                             fg=GREEN if ok else RED)
+            if ok:
+                color, text = GREEN, "Ready"
+            elif link_up:
+                color, text = DIM, "Off"
+            else:
+                color, text = RED, "Down"
+            dot.configure(fg=color)
+            status.configure(text=text, fg=color)
 
 
 class DetailInfoPanel:
     """Shows extended fields for the detail window."""
-    def __init__(self, parent):
-        self.frame = make_card(parent, "Extended Info")
+    KEYS = ["GPS", "Country", "Mount", "Boresight", "Desired", "Pointing",
+            "Attitude ±", "Likely Sat", "Router"]
+
+    def __init__(self, parent, title="Extended Info", keys=None, key_width=12):
+        self.frame = make_card(parent, title)
         self.rows = {}
-        keys = ["Country", "GPS Valid", "GPS Sats",
-                "Desired El", "Desired Az", "Attitude ±", "Obstruction", "Likely Sat",
-                "Dish ID", "Router"]
-        for key in keys:
+        for key in (keys or self.KEYS):
             row = tk.Frame(self.frame, bg=CARD)
-            row.pack(fill="x", padx=8, pady=1)
+            row.pack(fill="x", padx=8, pady=0)
             tk.Label(row, text=f"{key}:", bg=CARD, fg=DIM,
-                     font=F_KEY, width=16, anchor="w").pack(side="left")
+                     font=F_KEY, width=key_width, anchor="w").pack(side="left")
             var = tk.StringVar(value="--")
             e = copyable_label(row, var)
             e.pack(side="left", fill="x", expand=True)
@@ -714,6 +1181,166 @@ class DetailInfoPanel:
             var, e = self.rows[key]
             var.set(str(value))
             e.configure(fg=color or TEXT)
+
+
+class ObstructionMapPanel:
+    """The dish's own obstruction map (dish_get_obstruction_map), drawn as sent.
+
+    In FRAME_UT the map is in the dish's frame: the center is the panel normal and
+    the edge is max_theta_deg off-axis. Which way the image's "up" points on the
+    compass is not documented and could not yet be pinned from live data, so no
+    compass is drawn - the map shows WHAT is blocked and how far off-axis, not
+    which bearing. (On a boat the dish frame is the useful one anyway: the mast
+    and radar stay put relative to the panel as the hull turns.)"""
+    CLEAR  = "#1f4b7a"   # observed, full signal
+    PART   = ORANGE      # observed, reduced signal (0.1-0.9)
+    BLOCK  = RED         # observed, fully obstructed (0)
+    NODATA = "#0a0f16"   # no satellite has crossed this cell yet
+
+    def __init__(self, parent):
+        self.frame = make_card(parent, "Obstruction Map")
+        self.info_var = tk.StringVar(value="Waiting for the dish…")
+        tk.Label(self.frame, textvariable=self.info_var, bg=CARD, fg=DIM,
+                 font=F_TINY, anchor="w", justify="left",
+                 wraplength=300).pack(fill="x", padx=8)
+        self.canvas = tk.Canvas(self.frame, bg=self.NODATA, highlightthickness=0)
+        self.canvas.pack(fill="both", expand=True, padx=6, pady=(2, 6))
+        self._img = None      # n x n base image
+        self._shown = None    # scaled copy on the canvas (Tk needs the ref kept)
+        self._meta = None     # (rows, cols, max_theta, frame name)
+        self.canvas.bind("<Configure>", lambda e: self._redraw())
+
+    def set_unavailable(self, reason):
+        self._img, self._shown, self._meta = None, None, None
+        self.info_var.set(reason)
+        self._redraw()
+
+    def update(self, m):
+        n_r, n_c = int(m.num_rows), int(m.num_cols)
+        snr = list(m.snr)
+        if n_r == 0 or n_c == 0 or len(snr) != n_r * n_c:
+            self.set_unavailable("Obstruction map not ready yet")
+            return
+        seen = part = block = 0
+        rows = []
+        for r in range(n_r):
+            row = []
+            for v in snr[r * n_c:(r + 1) * n_c]:
+                if v < 0:
+                    row.append(self.NODATA)
+                    continue
+                seen += 1
+                if v >= 1.0:
+                    row.append(self.CLEAR)
+                elif v > 0:
+                    part += 1
+                    row.append(self.PART)
+                else:
+                    block += 1
+                    row.append(self.BLOCK)
+            rows.append("{" + " ".join(row) + "}")
+        img = tk.PhotoImage(width=n_c, height=n_r)
+        img.put(" ".join(rows))
+        self._img = img
+        self._meta = (n_r, n_c, float(m.max_theta_deg), enum_name(m, "map_reference_frame"))
+        bad = part + block
+        pct = 100.0 * bad / seen if seen else 0.0
+        self.info_var.set(
+            f"{seen:,} sky cells observed · {bad} with reduced signal ({pct:.1f}%) · "
+            f"updated {time.strftime('%H:%M')}")
+        self._redraw()
+
+    def _redraw(self):
+        c = self.canvas
+        c.delete("all")
+        w, h = c.winfo_width(), c.winfo_height()
+        if w < 20 or h < 20:
+            return
+        if self._img is None or self._meta is None:
+            c.create_text(w // 2, h // 2, text="No map yet", fill=DIM, font=F_SMALL)
+            return
+        n_r, n_c, max_theta, frame = self._meta
+        n = max(n_r, n_c)
+        LEGEND = 36                     # strip under the map for legend + note
+        room = min(w - 8, h - LEGEND - 4)
+        if room < 16:
+            return
+        # Tk only scales by whole numbers, so fit with zoom(a).subsample(b): the
+        # largest a/b (b <= 6) that keeps the map inside the card.
+        fits = [((room * d) // n, d) for d in range(1, 7) if (room * d) // n >= 1]
+        if fits:
+            a, b = max(fits, key=lambda ab: (ab[0] / ab[1], -ab[1]))
+        else:                           # card smaller than n/6 px: shrink only
+            a, b = 1, -(-n // room)
+        img = self._img.zoom(a) if a > 1 else self._img
+        self._shown = img.subsample(b) if b > 1 else img
+        size = self._shown.width()
+        cx, cy = w / 2.0, (h - LEGEND) / 2.0
+        c.create_image(cx, cy, image=self._shown)
+        r_out = size / 2.0
+        c.create_oval(cx - r_out, cy - r_out, cx + r_out, cy + r_out, outline=BORDER)
+        r_mid = r_out / 2.0
+        c.create_oval(cx - r_mid, cy - r_mid, cx + r_mid, cy + r_mid,
+                      outline=BORDER, dash=(2, 4))
+        c.create_line(cx - 5, cy, cx + 5, cy, fill=TEXT)
+        c.create_line(cx, cy - 5, cx, cy + 5, fill=TEXT)
+        c.create_text(cx + r_mid * 0.71 + 2, cy - r_mid * 0.71, anchor="sw",
+                      text=f"{max_theta / 2:.0f}°", fill=DIM, font=F_TINY)
+        c.create_text(cx + r_out * 0.71 + 2, cy - r_out * 0.71, anchor="sw",
+                      text=f"{max_theta:.0f}° off-axis", fill=DIM, font=F_TINY)
+        # legend + frame note
+        y = h - LEGEND + 4
+        x = 8
+        for color, label in ((self.CLEAR, "clear"), (self.PART, "reduced"),
+                             (self.BLOCK, "blocked")):
+            c.create_rectangle(x, y, x + 9, y + 9, fill=color, outline=BORDER)
+            c.create_text(x + 13, y + 5, text=label, fill=TEXT, font=F_TINY, anchor="w")
+            x += 72
+        note = ("+ = panel normal (dish frame)" if frame == "FRAME_UT"
+                else f"frame: {frame}")
+        c.create_text(8, y + 15, text=note, fill=DIM, font=F_TINY, anchor="nw")
+
+
+class OutagePanel:
+    """Outages listed in the dish's get_history, newest first."""
+    MAX_ROWS = 10
+
+    def __init__(self, parent):
+        self.frame = make_card(parent, "Recent Outages")
+        self.summary_var = tk.StringVar(value="--")
+        tk.Label(self.frame, textvariable=self.summary_var, bg=CARD, fg=DIM,
+                 font=F_SMALL, anchor="w").pack(fill="x", padx=8)
+        # A Text widget so the list can be selected and copied like the rest.
+        self.text = tk.Text(self.frame, bg=CARD, fg=TEXT, font=F_SMALL,
+                            relief="flat", bd=0, highlightthickness=0,
+                            height=6, wrap="none", cursor="xterm")
+        self.text.pack(fill="both", expand=True, padx=8, pady=(2, 6))
+        self.text.configure(state="disabled")
+
+    @staticmethod
+    def gps_ns_to_unix(ns):
+        return ns / 1e9 + GPS_EPOCH_UNIX - GPS_LEAP_S
+
+    def update(self, outages):
+        rows = sorted(((self.gps_ns_to_unix(o.start_timestamp_ns),
+                        enum_name(o, "cause"), o.duration_ns / 1e9)
+                       for o in outages), reverse=True)
+        if rows:
+            total = sum(r[2] for r in rows)
+            self.summary_var.set(f"{len(rows)} outage(s) in the dish's history, "
+                                 f"{total:.1f} s in all (local time)")
+        else:
+            self.summary_var.set("No outages in the dish's history")
+        lines = []
+        for t, cause, dur in rows[:self.MAX_ROWS]:
+            when = datetime.datetime.fromtimestamp(t).strftime("%H:%M:%S")
+            lines.append(f"{when}  {cause.replace('_', ' ').lower():<18}{dur:8.1f} s")
+        if len(rows) > self.MAX_ROWS:
+            lines.append(f"… {len(rows) - self.MAX_ROWS} older")
+        self.text.configure(state="normal")
+        self.text.delete("1.0", "end")
+        self.text.insert("1.0", "\n".join(lines))
+        self.text.configure(state="disabled")
 
 
 # ---------------------------------------------------------------------------
@@ -732,6 +1359,10 @@ LOG_FIELDS = [
     "firmware", "country",
     "cum_dl_gb", "cum_ul_gb",
     "likely_sat", "likely_sat_sep_deg",
+    # added for fw 2026.11 / Starlink Mini. tilt_deg above is now the dish's own
+    # alignment_stats.tilt_angle_deg (the old quaternion formula logged 180 - tilt).
+    "signal_quality", "power_w", "pointing_err_deg",
+    "alerts", "outage", "sw_update",
 ]
 
 
@@ -866,7 +1497,7 @@ class SatelliteMatcher:
 
     def match(self, lat_deg, lon_deg, az_deg, el_deg, alt_m=0.0, when=None):
         """Return (name, separation_deg, sat_az, sat_el) of the closest satellite,
-        or None. Vectorised SGP4 over the whole catalogue (~tens of ms).
+        or None. Vectorized SGP4 over the whole catalog (~tens of ms).
         `when` (UTC datetime) fixes the propagation epoch; defaults to now."""
         if self._array is None:
             return None
@@ -912,7 +1543,7 @@ class SatelliteMatcher:
     def snapshot(self, lat_deg, lon_deg, alt_m=0.0, min_el=0.0):
         """For the current instant, return per-satellite arrays for the sky map:
         dict(name=[...], az=[...], el=[...], sublat=[...], sublon=[...]) for every
-        satellite above min_el as seen from the dish. Vectorised; ~tens of ms."""
+        satellite above min_el as seen from the dish. Vectorized; ~tens of ms."""
         if self._array is None:
             return None
         np = self._np
@@ -1053,10 +1684,10 @@ class BorderMap:
 
 
 class SkyMapPanel:
-    """Top-down, dish-centred sky map: coastline/state/country borders, a fixed-scale
+    """Top-down, dish-centered sky map: coastline/state/country borders, a fixed-scale
     view with a reference ring, all Starlink sub-satellite points (re-propagated every
     poll so they move), and the likely satellite highlighted with a line to the dish."""
-    VIEW_HALF_KM = 450.0   # fixed left/right half-range (centre -> left/right edge)
+    VIEW_HALF_KM = 450.0   # fixed left/right half-range (center -> left/right edge)
     RING_KM      = 200.0   # reference ring radius
 
     def __init__(self, parent, sat_enabled_var, on_toggle, status_var):
@@ -1188,7 +1819,8 @@ class SkyMapPanel:
         # --- reference ring ---
         rp = self.RING_KM * ppk
         c.create_oval(cx - rp, cy - rp, cx + rp, cy + rp, outline=BLUE, dash=(3, 3))
-        c.create_text(cx + rp * 0.71, cy - rp * 0.71 - 6,
+        # label on the ring's right side: stays on-canvas when the card is short
+        c.create_text(cx + rp + 4, cy - 8, anchor="w",
                       text=f"{self.RING_KM:.0f} km", fill=BLUE, font=F_TINY)
 
         # --- boresight direction (extend well past the edge; tk clips it) ---
@@ -1231,7 +1863,7 @@ class SkyMapPanel:
         # --- info overlay ---
         info = f"{n_in} sats shown · {self.VIEW_HALF_KM:.0f} km L/R"
         if baz is not None:
-            info += f" · boresight {baz:.0f}°az {bel:.0f}°el"
+            info += f" · boresight {baz % 360:.0f}°az {bel:.0f}°el"
         c.create_text(8, 8, text=info, fill=DIM, font=F_TINY, anchor="nw")
 
     # ------------------------------------------------------------------
@@ -1647,7 +2279,7 @@ class Dashboard:
         # Live font scaling: rescale text as either window is resized (clamped range)
         self._font_scaler = FontScaler()
         attach_font_scaling(root, self._font_scaler, 1200, 760)
-        attach_font_scaling(self._detail, self._font_scaler, 900, 680)
+        attach_font_scaling(self._detail, self._font_scaler, 1000, 860)
         self._client = None
         self._error_count = 0
         self._obstr_event_count = 0
@@ -1665,6 +2297,12 @@ class Dashboard:
         self._sat_base_status = ""     # sat status line sans the live countdown suffix
         self._last_sat_name = ""       # most recent likely-satellite match (for logging)
         self._last_sat_sep = ""
+        # Fixed (unmotorized) panel - the Mini and Gen3 Standard. Set from
+        # alignment_stats.has_actuators on each status poll.
+        self._fixed_panel = False
+        self._power_w = None           # latest power_in sample from get_history (W)
+        self._refused = set()          # side requests this dish refuses (until reconnect)
+        self._next_hist = self._next_map = self._next_diag = 0.0
         self._border_map = BorderMap()  # coastline/state/country borders for the sky map
         threading.Thread(target=self._load_borders, daemon=True).start()
         self._poll_thread = threading.Thread(target=self._poll_loop, daemon=True)
@@ -1699,7 +2337,7 @@ class Dashboard:
             self._sat_status_var.set("Sat: matching…")
             self._sat_window_start = None   # force a match on next poll
         else:
-            self._sat_status_var.set("Sat: loading TLE catalogue…")
+            self._sat_status_var.set("Sat: loading TLE catalog…")
             threading.Thread(target=self._load_sat_tle, daemon=True).start()
 
     def _load_sat_tle(self):
@@ -1712,7 +2350,7 @@ class Dashboard:
     def _maybe_match_satellite(self):
         """Runs in the poll thread. The dish holds one satellite per 15 s handoff
         window, so re-match only when the window rolls over; otherwise just refresh
-        the countdown to the next handoff. Vectorised, never blocks the UI."""
+        the countdown to the next handoff. Vectorized, never blocks the UI."""
         if not (self._sat_on and self._sat_loaded):
             return
         now = datetime.datetime.now(datetime.timezone.utc)
@@ -1773,10 +2411,17 @@ class Dashboard:
             self._last_sat_name, self._last_sat_sep = "", ""
         else:
             name, sep, _saz, _sel = res
-            color = GREEN if sep < 3 else (YELLOW if sep < 8 else ORANGE)
-            self.detail_info.set("Likely Sat", f"{name}  (Δ{sep:.1f}°)", color)
-            self._sat_base_status = (f"Sat: nearest of catalogue, "
-                                     f"Δ{sep:.1f}° from boresight")
+            if self._fixed_panel:
+                # A fixed panel steers its beam electronically, tens of degrees off
+                # its face normal, so nearness to the normal says little about
+                # which satellite is in use: no good/bad color, and say so.
+                color = TEXT
+                self._sat_base_status = f"Sat: Δ{sep:.1f}° off panel normal (a guess)"
+            else:
+                color = GREEN if sep < 3 else (YELLOW if sep < 8 else ORANGE)
+                self._sat_base_status = (f"Sat: nearest in catalog, "
+                                         f"Δ{sep:.1f}° from boresight")
+            self.detail_info.set("Likely Sat", f"{name} Δ{sep:.1f}°", color)
             self._last_sat_name, self._last_sat_sep = name, f"{sep:.2f}"
         self._update_handoff_countdown(remain)
 
@@ -1896,8 +2541,8 @@ class Dashboard:
         self._detail = tk.Toplevel(self.root)
         self._detail.title("Starlink Detail")
         self._detail.configure(bg=BG)
-        self._detail.geometry("900x680")
-        self._detail.minsize(760, 560)
+        self._detail.geometry("1000x860")
+        self._detail.minsize(860, 700)
         # Keep alive with main window
         self._detail.protocol("WM_DELETE_WINDOW",
                                lambda: self._detail.withdraw())
@@ -1911,30 +2556,35 @@ class Dashboard:
         main = tk.Frame(self._detail, bg=BG)
         main.pack(fill="both", expand=True, padx=10, pady=8)
         main.columnconfigure((0, 1, 2), weight=1, uniform="col")
-        main.rowconfigure((0, 1), weight=1, uniform="row")
+        main.rowconfigure((0, 1, 2), weight=1, uniform="row")
 
-        # Satellite sky map — replaces the old Sky Position + Dish Tilt panels,
-        # spanning their two cells. (Tilt now shows as a value in Dish Info.)
+        # Row 0: satellite sky map (two cells) + the dish's own obstruction map.
         self._sat_enabled = tk.BooleanVar(value=True)
         self._sat_status_var = tk.StringVar(value="")
         self.sky_map = SkyMapPanel(main, self._sat_enabled,
                                    self._on_toggle_sat, self._sat_status_var)
         self.sky_map.frame.grid(row=0, column=0, columnspan=2,
                                 sticky="nsew", padx=4, pady=4)
+        self.obstr_map = ObstructionMapPanel(main)
+        self.obstr_map.frame.grid(row=0, column=2, sticky="nsew", padx=4, pady=4)
 
-        # Ready states
-        self.ready_panel = ReadyStatesPanel(main)
-        self.ready_panel.frame.grid(row=0, column=2, sticky="nsew", padx=4, pady=4)
-
-        # Dish info (moved from main window). Occupies the cell the removed
-        # "Per-Sector Map" card used (field 1028 was not sector data - see proto).
+        # Row 1: dish info, extended info, service + (read-only) settings.
         self.info_panel = InfoPanel(main)
         self.info_panel.frame.grid(row=1, column=0, sticky="nsew", padx=4, pady=4)
-
-        # Extended info (fills the two cells right of Dish Info)
         self.detail_info = DetailInfoPanel(main)
-        self.detail_info.frame.grid(row=1, column=1, columnspan=2,
-                                    sticky="nsew", padx=4, pady=4)
+        self.detail_info.frame.grid(row=1, column=1, sticky="nsew", padx=4, pady=4)
+        self.service_panel = DetailInfoPanel(
+            main, "Service & Settings",
+            keys=["Service", "Data", "Power", "Battery", "Snow melt",
+                  "Reboot hour", "Auto-off", "Power save"])
+        self.service_panel.frame.grid(row=1, column=2, sticky="nsew", padx=4, pady=4)
+
+        # Row 2: outages the dish reports + subsystem ready states.
+        self.outage_panel = OutagePanel(main)
+        self.outage_panel.frame.grid(row=2, column=0, columnspan=2,
+                                     sticky="nsew", padx=4, pady=4)
+        self.ready_panel = ReadyStatesPanel(main)
+        self.ready_panel.frame.grid(row=2, column=2, sticky="nsew", padx=4, pady=4)
 
     # ------------------------------------------------------------------
     def _fetch_location(self):
@@ -2023,8 +2673,17 @@ class Dashboard:
                 self._connect()
                 if first:
                     first = False
+                    self._refused = set()
+                    self._next_map = self._next_diag = 0.0
+                    self._next_hist = time.monotonic() + HISTORY_EVERY
                     hist = self._client.get_history()
                     self.root.after(0, self._seed_history, hist)
+                    self.root.after(0, self._apply_history_extras, hist)
+                    # Check the dish's live schema against PROTO_SRC, once per
+                    # connection (a firmware update reboots the dish -> reconnect).
+                    self.root.after(0, self.info_panel.set_schema, None)
+                    threading.Thread(target=self._check_schema,
+                                     args=(self._client,), daemon=True).start()
                 status = self._client.get_status()
                 self.root.after(0, self._apply_status, status)
                 self._maybe_match_satellite()
@@ -2036,6 +2695,8 @@ class Dashboard:
                 msg = str(e)[:80]
                 self.root.after(0, self.status_bar.update, False,
                                 f"Error ({self._error_count}): {msg}")
+            else:
+                self._poll_side_requests()
             # Sky map runs on TLE + GPS, independent of the dish gRPC link, so it
             # keeps moving even while the dish is briefly unreachable. Guarded in its
             # own try so a bad frame here can never kill the poll thread.
@@ -2046,16 +2707,82 @@ class Dashboard:
                                 f"sky map skipped: {str(e)[:60]}")
             time.sleep(POLL_INTERVAL)
 
-    def _seed_history(self, h):
-        """Pre-populate sparklines from the dish's onboard 900-second history buffer.
+    def _check_schema(self, client):
+        """Background thread: compare PROTO_SRC with the dish's live schema."""
+        try:
+            result = verify_schema(client)
+        except Exception as e:                      # never let the check kill a thread
+            result = ("na", f"check failed: {str(e)[:50]}")
+        if result[0] == "bad":
+            print("Schema check: fields moved on this firmware:\n  " +
+                  "\n  ".join(result[1]))
+        self.root.after(0, self.info_panel.set_schema, result)
 
-        Only drop/latency/throughput are seeded. History field 1010 is power_in
-        (watts), not a link-quality metric, so it is not seeded into any card.
+    def _poll_side_requests(self):
+        """Poll thread, after a good status poll: the slower requests, each on its
+        own clock and each guarded, so none can stall or break the status poll.
+        A request the dish refuses is not asked again until the next reconnect."""
+        now = time.monotonic()
+        jobs = (("history", "_next_hist", HISTORY_EVERY,
+                 lambda: self._client.get_history(), self._apply_history_extras,
+                 None),
+                ("map", "_next_map", MAP_EVERY,
+                 lambda: self._client.get_obstruction_map(), self.obstr_map.update,
+                 lambda why: self.obstr_map.set_unavailable(
+                     f"This dish does not share its obstruction map ({why})")),
+                ("diag", "_next_diag", DIAG_EVERY,
+                 lambda: self._client.get_diagnostics(), self._apply_diagnostics,
+                 lambda why: self.info_panel.set("Self-test", f"n/a ({why})", DIM)))
+        for key, attr, every, fetch, apply, on_refused in jobs:
+            if key in self._refused or now < getattr(self, attr):
+                continue
+            setattr(self, attr, now + every)
+            try:
+                resp = fetch()
+            except Exception as e:
+                if is_refusal(e):
+                    self._refused.add(key)
+                    if on_refused:
+                        why = e.code().name.lower().replace("_", " ")
+                        self.root.after(0, on_refused, why)
+                # any other error: the status poll will notice a dead link; retry
+                # this one on its normal clock.
+                continue
+            self.root.after(0, apply, resp)
+
+    def _apply_history_extras(self, h):
+        """UI thread: power draw and the outage list from a get_history reply."""
+        power = ring_ordered(h.power_in, h.current)
+        self._power_w = power[-1] if power else None
+        self.outage_panel.update(h.outages)
+
+    def _apply_diagnostics(self, d):
+        result = enum_name(d, "hardware_self_test")
+        if result == "PASSED":
+            self.info_panel.set("Self-test", "passed", GREEN)
+        elif result == "FAILED":
+            fd = d.DESCRIPTOR.fields_by_name["hardware_self_test_codes"].enum_type
+            codes = [fd.values_by_number[c].name if c in fd.values_by_number else str(c)
+                     for c in d.hardware_self_test_codes]
+            self.info_panel.set("Self-test",
+                                "FAILED: " + (", ".join(codes) or "no code"), RED)
+        else:
+            self.info_panel.set("Self-test", "no result yet", DIM)
+
+    def _seed_history(self, h):
+        """Pre-populate sparklines from the dish's onboard history ring buffers
+        (1 Hz, ~15 min). ring_ordered() puts them oldest -> newest and drops the
+        unwritten tail after a recent boot; reading the raw arrays in index order
+        (as before) scrambled the sparklines once the buffer had wrapped.
+
+        Only drop/latency/throughput are seeded. power_in (watts) feeds the Power
+        row via _apply_history_extras instead.
         """
-        dl  = [v / 1e6 for v in h.downlink_throughput_bps]
-        ul  = [v / 1e6 for v in h.uplink_throughput_bps]
-        lat = list(h.pop_ping_latency_ms)
-        drop = [v * 100 for v in h.pop_ping_drop_rate]
+        cur = h.current
+        dl  = [v / 1e6 for v in ring_ordered(h.downlink_throughput_bps, cur)]
+        ul  = [v / 1e6 for v in ring_ordered(h.uplink_throughput_bps, cur)]
+        lat = ring_ordered(h.pop_ping_latency_ms, cur)
+        drop = [v * 100 for v in ring_ordered(h.pop_ping_drop_rate, cur)]
 
         for v in lat:  self.card_latency.spark.push(v)
         for v in drop: self.card_drop.spark.push(v)
@@ -2069,11 +2796,67 @@ class Dashboard:
         self._ul_history.extend(ul[::POLL_INTERVAL])
         self._draw_history()
 
+    # Alert flags (DishAlerts field names) by how loudly to show them. Anything not
+    # listed is a warning (yellow); these are informational (blue) or serious (red).
+    _ALERT_INFO = {"is_heating", "is_power_save_idle", "install_pending"}
+    _ALERT_SEVERE = {"thermal_shutdown", "motors_stuck", "dish_water_detected",
+                     "router_water_detected", "no_ethernet_link"}
+
+    def _collect_alerts(self, s):
+        """[(text, severity)] for everything the dish says is wrong or unusual:
+        active alert flags, a current outage, a service disablement, rate limits,
+        persistently low signal, moving fast, stow. Severity: 0 info, 1 warn, 2 bad."""
+        out = []
+        for fd in s.alerts.DESCRIPTOR.fields:
+            if getattr(s.alerts, fd.name):
+                sev = (0 if fd.name in self._ALERT_INFO else
+                       2 if fd.name in self._ALERT_SEVERE else 1)
+                out.append((fd.name.replace("_", " "), sev))
+        if s.HasField("outage"):
+            out.append(("outage: " + enum_name(s.outage, "cause").replace("_", " ").lower(), 2))
+        code = enum_name(s, "disablement_code")
+        if code not in ("OKAY", "UNKNOWN_STATE"):
+            out.append(("service: " + code.replace("_", " ").lower(), 2))
+        for field, label in (("dl_bandwidth_restricted_reason", "download"),
+                             ("ul_bandwidth_restricted_reason", "upload")):
+            why = enum_name(s, field)
+            if why not in ("NO_LIMIT", "UNKNOWN"):
+                out.append((f"{label} limited: {why.replace('_', ' ').lower()}", 1))
+        if s.is_snr_persistently_low:
+            out.append(("signal persistently low", 1))
+        if s.is_moving_fast_persisted:
+            out.append(("moving fast", 1))
+        if s.stow_requested:
+            out.append(("stow requested", 0))
+        return out
+
+    @staticmethod
+    def _describe_update(s):
+        """'idle', 'fetching 86%', 'reboot required (ready)', ... from the update stats."""
+        st = s.software_update_stats
+        state = enum_name(st, "software_update_state")
+        if state == "SOFTWARE_UPDATE_STATE_UNKNOWN":
+            state = enum_name(s, "software_update_state")
+        text = state.replace("SOFTWARE_UPDATE_STATE_", "").replace("_", " ").lower()
+        p = st.software_update_progress
+        if state in ("FETCHING", "PRE_CHECK", "WRITING", "POST_CHECK") and 0 < p < 1:
+            text += f" {p * 100:.0f}%"
+        if state == "REBOOT_REQUIRED" or st.update_requires_reboot:
+            if s.swupdate_reboot_ready:
+                text += " · reboot ready"
+            elif s.seconds_until_swupdate_reboot_possible > 0:
+                text += f" · reboot in {s.seconds_until_swupdate_reboot_possible // 60} min"
+        color = (ORANGE if state == "FAULTED" else
+                 YELLOW if state not in ("IDLE", "SOFTWARE_UPDATE_STATE_UNKNOWN", "DISABLED")
+                 else GREEN)
+        return text, color
+
     def _apply_status(self, s):
         dl = s.downlink_throughput_bps / 1e6
         ul = s.uplink_throughput_bps / 1e6
         el = s.boresight_elevation_deg
-        az = s.boresight_azimuth_deg
+        az = s.boresight_azimuth_deg          # dish sends -180..180
+        az360 = az % 360.0
         self._last_boresight = (el, az)   # consumed by optional TLE sat matcher
 
         obstr = s.obstruction_stats
@@ -2081,6 +2864,9 @@ class Dashboard:
         obstructed = obstr.currently_obstructed
         snr_ok = s.is_snr_above_noise_floor
         gps = s.gps_stats
+        al = s.alignment_stats
+        self._fixed_panel = enum_name(al, "has_actuators") == "HAS_ACTUATORS_NO"
+        link_up = s.pop_ping_latency_ms > 0 and s.pop_ping_drop_rate < 1.0
 
         # Main window metrics
         self.card_latency.update(s.pop_ping_latency_ms)
@@ -2096,7 +2882,9 @@ class Dashboard:
         self.info_panel.set("ID", di.id)
         self.info_panel.set("Hardware", di.hardware_version)
         self.info_panel.set_firmware(di.software_version, KNOWN_FIRMWARE)
-        self.info_panel.set("Uptime", f"{uptime_h}h {uptime_m}m")
+        self.info_panel.set("Uptime", f"{uptime_h}h {uptime_m}m · boot #{di.bootcount}")
+        sw_text, sw_color = self._describe_update(s)
+        self.info_panel.set("Update", sw_text, sw_color)
         self._cum_dl_gb += dl * POLL_INTERVAL / 8 / 1e3  # Mbps × s → MB → GB
         self._cum_ul_gb += ul * POLL_INTERVAL / 8 / 1e3
         cum_total = self._cum_dl_gb + self._cum_ul_gb
@@ -2106,20 +2894,66 @@ class Dashboard:
             usage_str = f"↓{self._cum_dl_gb:.2f} ↑{self._cum_ul_gb:.2f} GB"
         self.info_panel.set("Usage", usage_str)
 
-        # Status panel — real obstruction fraction, GPS fix, and signal-vs-noise-floor.
+        # Tilt: the dish's own measurement. (The old formula from the orientation
+        # quaternion, acos(w²-x²-y²+z²), gave the angle to straight DOWN, i.e.
+        # 180 - tilt: the panel normal is the dish's +Z axis, which points up.)
+        tilt = al.tilt_angle_deg
+        self.info_panel.set("Tilt", f"{tilt:.1f}° from vertical")
+
+        # Pointing vs the dish's own preferred direction (desired_boresight_*).
+        daz, dele = al.desired_boresight_azimuth_deg, al.desired_boresight_elevation_deg
+        point_err = None
+        if daz or dele:
+            point_err = angle_between(az, el, daz, dele)
+            pt_color = GREEN if point_err < 10 else YELLOW
+            self.status_panel.set("Pointing", f"{point_err:.0f}° off target", pt_color)
+            # For a fixed panel, say what to change: which way to face, and the
+            # tilt to set (a panel's tilt from vertical = 90 - its elevation).
+            hint = []
+            if self._fixed_panel and point_err >= 3:
+                if abs((daz - az + 540.0) % 360.0 - 180.0) >= 3:
+                    hint.append(f"face {daz % 360:.0f}°")
+                if abs(dele - el) >= 3:
+                    hint.append(f"tilt {90 - dele:.0f}°")
+            self.detail_info.set("Pointing", f"{point_err:.0f}°: " + " ".join(hint)
+                                 if hint else f"{point_err:.0f}° off", pt_color)
+            self.detail_info.set("Desired", f"{daz % 360:.1f}° az · {dele:.1f}° el")
+        else:
+            self.status_panel.set("Pointing", "--", DIM)
+            self.detail_info.set("Pointing", "--", DIM)
+            self.detail_info.set("Desired", "--", DIM)
+
+        # Status panel — obstruction, signal, alerts, pointing, power, GPS, link.
         self.status_panel.set("Obstructed", "Yes" if obstructed else "No",
                               RED if obstructed else GREEN)
         ob_color = GREEN if frac_obstr < 0.5 else (YELLOW if frac_obstr < 2 else RED)
         self.status_panel.set("Obstruction", f"{frac_obstr:.2f}%", ob_color)
+        sq = s.signal_quality
+        if not snr_ok:
+            sig_text, sig_color = "below floor", RED
+        elif s.is_snr_persistently_low:
+            sig_text, sig_color = "persistently low", YELLOW
+        else:
+            sig_text, sig_color = "above floor", GREEN
+        sig_text = f"{sq * 100:.0f}% · {sig_text}" if sq > 0 else sig_text
+        self.status_panel.set("Signal", sig_text, sig_color)
+        alerts = self._collect_alerts(s)
+        if alerts:
+            worst = max(sev for _, sev in alerts)
+            self.status_panel.set("Alerts", ", ".join(t for t, _ in alerts),
+                                  (BLUE, YELLOW, RED)[worst])
+        else:
+            self.status_panel.set("Alerts", "none", GREEN)
+        self.status_panel.set("Boresight", f"{az360:.0f}° az · {el:.0f}° el")
+        ps = s.power_source_stats
+        if self._power_w is not None:
+            self.status_panel.set("Power", f"{self._power_w:.1f} W")
+        else:
+            self.status_panel.set("Power", "--", DIM)
         self.status_panel.set("GPS Fix",
                               f"{gps.gps_sats} sats" if gps.gps_valid else "no fix",
                               GREEN if gps.gps_valid else RED)
         self.status_panel.set("Ethernet", f"{s.eth_speed_mbps} Mbps")
-        self.status_panel.set("Elevation", f"{el:.1f}°")
-        self.status_panel.set("Azimuth", f"{az:.1f}°")
-        self.status_panel.set("Signal",
-                              "Above noise floor" if snr_ok else "Below noise floor",
-                              GREEN if snr_ok else RED)
         self.status_panel.set("Uptime", f"{uptime_h}h {uptime_m}m")
         self.status_panel.set("Firmware", di.software_version)
 
@@ -2127,33 +2961,68 @@ class Dashboard:
         self._ul_history.append(ul)
         self._draw_history()
 
-        # Dish tilt from the NED->dish orientation quaternion (q_scalar,q_x,q_y,q_z).
-        q = s.ned2dish_quaternion
-        w, x, y, z = q.q_scalar, q.q_x, q.q_y, q.q_z
-        tilt_log = ""
-        if abs(w) > 0.01 or abs(x) > 0.01:
-            rz = w*w - x*x - y*y + z*z
-            tilt_deg = math.degrees(math.acos(max(-1.0, min(1.0, rz))))
-            self.info_panel.set("Tilt", f"{tilt_deg:.1f}° from vertical")
-            tilt_log = f"{tilt_deg:.2f}"
+        self.ready_panel.update(s.ready_states, link_up)
 
-        self.ready_panel.update(s.ready_states)
-
-        # Extended info panel — GPS fix, the dish's desired (target) boresight, and
-        # attitude uncertainty, all from the authoritative alignment_stats/gps_stats.
-        al = s.alignment_stats
+        # Extended info panel — GPS fix, mount, pointing, attitude.
         self.detail_info.set("Country", di.country_code)
-        self.detail_info.set("GPS Valid", "Yes" if gps.gps_valid else "No",
+        self.detail_info.set("GPS", f"fix · {gps.gps_sats} sats" if gps.gps_valid
+                             else f"no fix · {gps.gps_sats} sats",
                              GREEN if gps.gps_valid else RED)
-        self.detail_info.set("GPS Sats", gps.gps_sats)
-        self.detail_info.set("Desired El", f"{al.desired_boresight_elevation_deg:.1f}°")
-        self.detail_info.set("Desired Az", f"{al.desired_boresight_azimuth_deg:.1f}°")
+        mount = enum_name(al, "has_actuators")
+        self.detail_info.set("Mount", {"HAS_ACTUATORS_NO": "fixed (no motors)",
+                                       "HAS_ACTUATORS_YES": "motorized"}.get(mount, "--"))
+        self.detail_info.set("Boresight", f"{az360:.1f}° az · {el:.1f}° el")
         self.detail_info.set("Attitude ±", f"{al.attitude_uncertainty_deg:.2f}°")
-        self.detail_info.set("Obstruction", f"{frac_obstr:.2f}%")
-        self.detail_info.set("Dish ID", di.id)
         routers = list(s.connected_routers)
         if routers:
             self.detail_info.set("Router", routers[0])
+
+        # Service & settings (read-only; the dashboard never changes the dish).
+        sp = self.service_panel
+        cos = enum_name(s, "class_of_service").replace("UNKNOWN_USER_CLASS_OF_SERVICE", "--")
+        sp.set("Service", f"{cos.lower().replace('_', ' ')} · "
+                          f"{enum_name(s, 'mobility_class').lower()}")
+        limits = [f"{d} {enum_name(s, f).replace('_', ' ').lower()}"
+                  for d, f in (("dl", "dl_bandwidth_restricted_reason"),
+                               ("ul", "ul_bandwidth_restricted_reason"))
+                  if enum_name(s, f) not in ("NO_LIMIT", "UNKNOWN")]
+        sp.set("Data", ("metered" if s.treat_as_metered else "unmetered") + " · " +
+               (", ".join(limits) if limits else "no limit"),
+               YELLOW if limits else None)
+        src = enum_name(ps, "power_source")
+        src_txt = {"usbc": "USB-C", "battery": "battery",
+                   "usbc_and_battery": "USB-C+batt"}.get(src, "")
+        pw = f"{self._power_w:.1f} W" if self._power_w is not None else "--"
+        if ps.usbc_stats.power_w > 0:
+            pw += f" · USB-C {ps.usbc_stats.power_w:.0f}/{ps.usbc_stats.max_power_w:.0f} W"
+        elif src_txt:
+            pw += f" · {src_txt}"
+        sp.set("Power", pw)
+        b = ps.battery_stats
+        if b.battery_attached:
+            batt = f"{b.state_of_charge}%"
+            batt += " charging" if b.is_charging else (
+                f" · {b.time_to_empty_minutes} min left" if b.time_to_empty_minutes else "")
+            sp.set("Battery", batt, GREEN if b.state_of_charge >= 30 else YELLOW)
+        else:
+            sp.set("Battery", "none", DIM)
+        cfg = s.config
+        sp.set("Snow melt", enum_name(cfg, "snow_melt_mode").replace("_", " ").lower())
+        sp.set("Reboot hour", f"{cfg.swupdate_reboot_hour:02d}:00 dish time" +
+               (" · 3-day deferral" if cfg.swupdate_three_day_deferral_enabled else ""))
+        offs = []
+        if cfg.no_burst_auto_off_enabled:
+            offs.append(f"no signal {cfg.no_burst_auto_off_timeout_seconds // 60} min")
+        if cfg.loss_of_ext_power_auto_off_enabled:
+            offs.append(f"power loss "
+                        f"{cfg.loss_of_ext_power_auto_off_timeout_seconds // 60} min")
+        sp.set("Auto-off", " · ".join(offs) if offs else "off")
+        if cfg.power_save_mode:
+            start = cfg.power_save_start_minutes
+            sp.set("Power save", f"{start // 60:02d}:{start % 60:02d} for "
+                                 f"{cfg.power_save_duration_minutes} min")
+        else:
+            sp.set("Power save", "off")
 
         self.status_bar.update(True,
             f"dl {dl:.1f} Mbps  ul {ul:.1f} Mbps  "
@@ -2173,8 +3042,8 @@ class Dashboard:
             "obstruction_pct":     f"{frac_obstr:.4f}",
             "currently_obstructed": 1 if obstructed else 0,
             "boresight_el_deg":    f"{el:.2f}",
-            "boresight_az_deg":    f"{az:.2f}",
-            "tilt_deg":            tilt_log,
+            "boresight_az_deg":    f"{az:.2f}",      # raw, as the dish sends it
+            "tilt_deg":            f"{tilt:.2f}",
             "snr_above_noise_floor": 1 if snr_ok else 0,
             "eth_mbps":            s.eth_speed_mbps,
             "uptime_s":            s.device_state.uptime_s,
@@ -2193,6 +3062,12 @@ class Dashboard:
             "cum_ul_gb":           f"{self._cum_ul_gb:.6f}",
             "likely_sat":          self._last_sat_name,
             "likely_sat_sep_deg":  self._last_sat_sep,
+            "signal_quality":      f"{sq:.3f}",
+            "power_w":             f"{self._power_w:.2f}" if self._power_w is not None else "",
+            "pointing_err_deg":    f"{point_err:.2f}" if point_err is not None else "",
+            "alerts":              ";".join(t for t, _ in alerts),
+            "outage":              enum_name(s.outage, "cause") if s.HasField("outage") else "",
+            "sw_update":           sw_text,
         })
 
     def _draw_history(self):
@@ -2317,7 +3192,7 @@ def _setup_crash_logging(root):
             traceback.print_exception(exc, val, tb)   # also to stderr if present
         except Exception:
             pass
-    # tkinter calls this for exceptions raised inside callbacks; default behaviour
+    # tkinter calls this for exceptions raised inside callbacks; default behavior
     # already continues, but we route it to a persistent log we can inspect later.
     root.report_callback_exception = _report
 

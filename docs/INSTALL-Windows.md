@@ -85,8 +85,10 @@ From inside the project folder:
 python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
 ```
-This installs `grpcio` + `grpcio-tools` + `pyserial` (required) and `sgp4` + `numpy`
-+ `Pillow` (the satellite sky map and smooth obstruction overlay).
+This installs `grpcio` + `grpcio-tools` + `grpcio-reflection` + `pyserial` (required)
+and `sgp4` + `numpy` + `Pillow` (the satellite sky map). `grpcio-reflection` lets the
+app check the dish's live schema on connect; without it the app still runs and falls
+back to comparing the firmware version string.
 
 ### 5. Run it
 ```powershell
@@ -123,5 +125,6 @@ for the `--console` and `--onedir` options.
 | Exe blocked by SmartScreen | It is unsigned. **More info -> Run anyway**. |
 | Exe leaves no logs and forgets settings | It is in a read-only folder such as `C:\Program Files`. Move it somewhere writable. |
 | No dish data | Machine is not on the Starlink network, or the dish is unreachable at `192.168.100.1`. |
-| Firmware-mismatch banner (amber) | Expected after the dish updates itself. The app keeps running; see the README for promoting the new build to "known". |
+| Schema row says "N field(s) moved" (amber banner) | The dish's firmware moved a field the app reads; the banner names it. The app keeps running; see "Updating for a new firmware" in the README. |
+| Schema row says "not checked" | `grpcio-reflection` is missing (from source: `pip install grpcio-reflection`) or the dish refused reflection. The app falls back to the firmware-version check. |
 | Sky map is empty | From source: `sgp4`/`numpy` not installed. Either build: no GPS fix and no manual location set yet. |
