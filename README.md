@@ -40,7 +40,8 @@ the Starlink Mini; the panels are described below.)
   - COM-port selector (auto-detect, remembers last port) and Connect / Set-Manual controls
   - **Live 5-line NMEA feed** — the raw serial sentences, auto-scrolling
 - Every displayed value is selectable and copyable (Ctrl+C)
-- Window text scales with window size; resize freely
+- Window text scales with window size; resize freely. Both windows open sized and
+  placed to fit above the taskbar, shrinking on a small screen
 
 **Detail window**
 - **Satellite sky map** — a top-down, dish-centered map (coastlines + state/country

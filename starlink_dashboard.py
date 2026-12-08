@@ -2261,6 +2261,33 @@ def _haversine_km(lat1, lon1, lat2, lon2):
     return R * 2 * math.asin(math.sqrt(a))
 
 
+def place_on_screen(win, w, h):
+    """Open a window at w x h, shrunk to fit the desktop's work area (the screen
+    less the taskbar), and placed so its title bar and bottom edge both show.
+
+    Left to Windows, a new window lands about 60-100 px down the screen, so on a
+    960-px-tall desktop (1200 px at 125% scaling) an 820-860 px window ends under
+    the taskbar. Tk here is DPI-unaware, so the work area Windows reports is in
+    the same scaled pixels as Tk's geometry."""
+    sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+    left, top, right, bottom = 0, 0, sw, sh - 48      # fallback: typical taskbar
+    if sys.platform.startswith("win"):
+        try:
+            import ctypes
+            from ctypes import wintypes
+            r = wintypes.RECT()
+            if ctypes.windll.user32.SystemParametersInfoW(0x30, 0, ctypes.byref(r), 0):
+                left, top, right, bottom = r.left, r.top, r.right, r.bottom
+        except Exception:
+            pass
+    chrome_w, chrome_h = 16, 40       # borders + title bar, outside Tk's w x h
+    w = max(1, min(w, right - left - chrome_w))
+    h = max(1, min(h, bottom - top - chrome_h))
+    x = left + max(0, (right - left - w - chrome_w) // 2)
+    y = top + max(0, (bottom - top - h - chrome_h) // 2)
+    win.geometry(f"{w}x{h}+{x}+{y}")
+
+
 # ---------------------------------------------------------------------------
 # Main Dashboard
 # ---------------------------------------------------------------------------
@@ -2270,7 +2297,7 @@ class Dashboard:
         self.root = root
         root.title("Starlink Monitor")
         root.configure(bg=BG)
-        root.geometry("1200x820")
+        place_on_screen(root, 1200, 820)
         root.minsize(1000, 700)
 
         init_fonts(root)             # create scalable named fonts before any widgets
@@ -2388,7 +2415,8 @@ class Dashboard:
         lat = self.location_panel._dish_lat
         lon = self.location_panel._dish_lon
         if lat is None or lon is None:
-            self.root.after(0, self.sky_map.update, None, None, None, None, None, None)
+            self.root.after(0, self.sky_map.update,
+                            None, None, None, None, None, None, None)
             return
         try:
             snap = self._sat_matcher.snapshot(lat, lon, min_el=20.0)
@@ -2541,7 +2569,7 @@ class Dashboard:
         self._detail = tk.Toplevel(self.root)
         self._detail.title("Starlink Detail")
         self._detail.configure(bg=BG)
-        self._detail.geometry("1000x860")
+        place_on_screen(self._detail, 1000, 860)
         self._detail.minsize(860, 700)
         # Keep alive with main window
         self._detail.protocol("WM_DELETE_WINDOW",
