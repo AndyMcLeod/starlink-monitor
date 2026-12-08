@@ -190,6 +190,23 @@ Notes:
 
 ---
 
+## Rebuilding the papers' Word files
+
+`docs/` holds a [case study](docs/starlink-monitor-case-study.md) and a
+[one-page summary](docs/starlink-monitor-summary.md) on how this tool was built. Each
+`.md` is the source; the `.docx` beside it is built from it. After editing a `.md`:
+
+```bash
+pip install python-docx
+python build_docs.py           # rebuilds both .docx in docs/
+```
+
+The build is deterministic: unchanged Markdown gives a byte-identical `.docx`, so git
+shows a `.docx` as changed only when its text or figure changed. Don't edit a `.docx`
+by hand; the next build overwrites it.
+
+---
+
 ## Requirements
 
 | Component | Notes |
