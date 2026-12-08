@@ -183,6 +183,10 @@ Notes:
 - Build with the **same Python** you run the app with, so the frozen build matches
   the tested environment. The optional `sgp4`/`numpy`/`Pillow` packages are bundled
   automatically when present, so the satellite sky map works in the exe.
+- **The icon** (the exe file, both windows and the taskbar) is
+  `assets/starlink_monitor.ico`, drawn by `python assets/make_icon.py` (needs
+  Pillow; 16–256 px, each size drawn on its own). To change it, edit the drawing,
+  re-run the script, then rebuild.
 
 ---
 

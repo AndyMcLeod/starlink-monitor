@@ -3225,6 +3225,22 @@ def _setup_crash_logging(root):
     root.report_callback_exception = _report
 
 
+def set_app_icon(root):
+    """Give every window the app icon (assets/, drawn by assets/make_icon.py).
+    `default=` makes it the icon of each Toplevel created later too, so the detail
+    window gets it. A missing file only leaves Tk's default icon."""
+    base = _bundle_base() / "assets"
+    try:
+        if sys.platform.startswith("win"):
+            root.iconbitmap(default=str(base / "starlink_monitor.ico"))
+        else:
+            img = tk.PhotoImage(file=str(base / "starlink_monitor.png"))
+            root.iconphoto(True, img)
+            root._app_icon = img          # keep a reference, or Tk drops the image
+    except Exception as e:
+        print(f"App icon not set: {e}")
+
+
 def main():
     # A --windowed frozen build has no console: sys.stdout/stderr are None, and the
     # startup print()s below would crash before the UI appears. Route them to a log
@@ -3248,8 +3264,17 @@ def main():
         print(f"Failed to compile proto: {e}")
         sys.exit(1)
 
+    if sys.platform.startswith("win"):
+        # Own taskbar group, so the taskbar shows the app icon rather than
+        # python.exe's when run from source. Must precede the first window.
+        try:
+            from ctypes import windll
+            windll.shell32.SetCurrentProcessExplicitAppUserModelID("StarlinkMonitor")
+        except Exception:
+            pass
     root = tk.Tk()
     _setup_crash_logging(root)
+    set_app_icon(root)
 
     # Dark title bar on Windows — must run after mainloop starts so the HWND exists
     def _apply_dark_titlebar():

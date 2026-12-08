@@ -27,6 +27,7 @@ BUILD = ROOT / "build"
 PROTO_OUT = BUILD / "proto"
 APP = ROOT / "starlink_dashboard.py"
 NAME = "StarlinkMonitor"
+ICON = ROOT / "assets" / "starlink_monitor.ico"     # drawn by assets/make_icon.py
 
 
 def run(cmd):
@@ -64,6 +65,8 @@ def gen_proto():
 def build(console=False, onedir=False):
     if not have("PyInstaller"):
         raise SystemExit("PyInstaller not installed. Run:  pip install pyinstaller")
+    if not ICON.exists():
+        raise SystemExit(f"{ICON} missing. Run:  python assets/make_icon.py")
     sep = ";" if sys.platform.startswith("win") else ":"
     cmd = [sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean",
            "--name", NAME,
@@ -75,6 +78,9 @@ def build(console=False, onedir=False):
            "--paths", str(PROTO_OUT),
            "--add-data", f"{PROTO_OUT / 'starlink_pb2.py'}{sep}.",
            "--add-data", f"{PROTO_OUT / 'starlink_pb2_grpc.py'}{sep}.",
+           # the exe file's icon, and the same .ico bundled for the window icons
+           "--icon", str(ICON),
+           "--add-data", f"{ICON}{sep}assets",
            "--hidden-import", "starlink_pb2",
            "--hidden-import", "starlink_pb2_grpc",
            "--hidden-import", "serial",
