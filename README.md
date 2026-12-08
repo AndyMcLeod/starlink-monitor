@@ -2,14 +2,15 @@
 
 A standalone Python GUI dashboard for monitoring a Starlink dish in real time.
 It connects directly to the dish's **local gRPC API** — no Starlink app, SpaceX
-login, or internet account required. Everything stays on your LAN.
+login, or internet account required. Dish data stays on your LAN; the only internet
+lookups are public ones (see the Disclaimer).
 
 ![Main window](docs/screenshot-main.png)
 
 The detail window adds the dish's own obstruction map, its outage list, pointing
 guidance, update and self-test status, service and settings, and an optional
-"likely satellite" estimate. (The screenshots predate the December 2026 update for
-the Starlink Mini; the panels are described below.)
+"likely satellite" estimate. (Screenshots: a Starlink Mini on firmware
+2026.11.18, December 2026; the dish ID, router ID, coordinates and IP are masked.)
 
 ![Detail window](docs/screenshot-detail.png)
 
@@ -49,8 +50,8 @@ the Starlink Mini; the panels are described below.)
   in real time as they're re-propagated each poll. The likely satellite is
   highlighted with a line to the dish and its boresight offset. Fixed scale
   (~450 km left/right) with a 200 km reference ring, a boresight bearing line, and
-  a north indicator. (Borders come from a one-time cached Natural Earth GeoJSON;
-  falls back to a grid if offline.)
+  a north indicator. (Borders come from a cached Natural Earth GeoJSON, refreshed
+  every 30 days; falls back to a grid if offline.)
 - **Obstruction map** — the dish's own map (`dish_get_obstruction_map`, refreshed
   every minute): each sky cell a satellite has crossed, colored clear / reduced
   signal / blocked, with a count of cells observed and how many showed reduced
@@ -160,7 +161,7 @@ bundled modules instead (see the `FROZEN` branch of `ensure_proto_compiled`).
 
 ```bash
 pip install pyinstaller
-python build_exe.py            # -> dist/StarlinkMonitor.exe  (single windowed exe, ~36 MB)
+python build_exe.py            # -> dist/StarlinkMonitor.exe  (single windowed exe, ~38 MB)
 python build_exe.py --console  # keep a console window for startup/debug output
 python build_exe.py --onedir   # a folder build (faster launch; no per-run unpack)
 ```
@@ -170,6 +171,12 @@ Notes:
   (daily CSV logs, TLE + border caches, `crash.log`) and `location.json` in the
   same folder as `StarlinkMonitor.exe` — not in a temp dir. Put the exe somewhere
   writable (not `C:\Program Files`).
+- **The windowed exe has no console.** Its startup messages and any error go to
+  `data/console.log` and `data/crash.log`; read those first when something looks
+  wrong.
+- **Testing a fresh copy?** Copy `data/starlink_tle.txt` along with it. An empty
+  `data/` downloads the satellite catalog from CelesTrak, which refuses a repeat
+  download of the same data within about two hours (HTTP 403).
 - **One-file vs one-dir.** The single `.exe` is simplest to hand off but unpacks to
   `%TEMP%` on every launch, which is slow from a memory card; `--onedir` (distribute
   the whole `dist/StarlinkMonitor/` folder, e.g. zipped) launches faster.
@@ -320,6 +327,10 @@ bump that moves nothing needs no action at all. If the Schema row says
 
 ## Disclaimer
 
-This tool talks only to your own dish on your local network; it does not contact
-SpaceX servers. Field numbers are empirical and may change with firmware. Use at
-your own risk.
+This tool reads only from your own dish on your local network; it never contacts
+SpaceX servers and never changes the dish. Its only internet requests are public
+lookups: IP geolocation (`ip-api.com`), the Starlink orbital elements (CelesTrak,
+at most every 8 hours) and the Natural Earth borders (from GitHub, at most every 30
+days). Field numbers come
+from the dish's own reflection and are checked on every connect, but a firmware
+update can still move them. Use at your own risk.

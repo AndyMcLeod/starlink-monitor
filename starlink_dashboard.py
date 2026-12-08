@@ -731,7 +731,7 @@ _FONT_SPECS = {              # name: (family, base_size, weight)
     "F_SMALL":      ("Consolas", 10, "normal"),  # secondary labels
     "F_TINY":       ("Consolas",  8, "normal"),  # axis tick labels
     "F_BIG":        ("Consolas", 28, "bold"),    # metric card main number
-    "F_SMALL_BOLD": ("Consolas", 10, "bold"),    # emphasised secondary labels
+    "F_SMALL_BOLD": ("Consolas", 10, "bold"),    # emphasized secondary labels
     "F_TITLE":      ("Consolas", 14, "bold"),    # window header banners
 }
 _FONT_OBJS = {}   # name -> tkfont.Font (populated by init_fonts)

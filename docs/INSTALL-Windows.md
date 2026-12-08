@@ -127,4 +127,6 @@ for the `--console` and `--onedir` options.
 | No dish data | Machine is not on the Starlink network, or the dish is unreachable at `192.168.100.1`. |
 | Schema row says "N field(s) moved" (amber banner) | The dish's firmware moved a field the app reads; the banner names it. The app keeps running; see "Updating for a new firmware" in the README. |
 | Schema row says "not checked" | `grpcio-reflection` is missing (from source: `pip install grpcio-reflection`) or the dish refused reflection. The app falls back to the firmware-version check. |
-| Sky map is empty | From source: `sgp4`/`numpy` not installed. Either build: no GPS fix and no manual location set yet. |
+| Sky map is empty, or says "Need a dish GPS fix" | From source: `sgp4`/`numpy` not installed. Either build: no GPS fix and no manual location set yet. |
+| "Sat unavailable - TLE download failed: HTTP Error 403" | CelesTrak refuses a repeat download of the same satellite catalog within about two hours. It happens when `data\` has no `starlink_tle.txt` yet (a fresh copy) and another copy downloaded recently. Wait two hours, or copy `data\starlink_tle.txt` from a working install. |
+| Exe misbehaves but shows no error | The windowed exe has no console. Read `data\console.log` and `data\crash.log` next to the exe. |
