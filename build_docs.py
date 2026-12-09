@@ -14,7 +14,9 @@ Usage:
 Requires: pip install python-docx
 
 The converter handles only what the papers use: # headings, pipe tables, one figure
-per ![caption](file.png) line (resolved against docs/), bullet and numbered lists,
+per ![caption](file.png) line (resolved against docs/, set at the paper's figure
+width in PAPERS; the alt text is not printed, so a caption is its own line), bullet
+and numbered lists,
 > blockquotes, --- rules, and inline **bold**, *italic*, `code`, [text](url) and
 <url>. The output is deterministic: the same .md gives a byte-identical .docx, so a
 rebuild shows in git only when the text or a figure changed.
@@ -33,11 +35,12 @@ from docx.shared import Inches, Pt, RGBColor
 ROOT = Path(__file__).resolve().parent
 DOCS = ROOT / "docs"
 
-# (stem, body font size in pt, compact layout). The summary is compact so it stays
-# on one page: smaller margins, tighter spacing.
+# (stem, body font size in pt, compact layout, figure width in inches). The summary is
+# compact so its text stays on one page: smaller margins, tighter spacing. Its two
+# screenshots follow on a second page, at a width that fits both there.
 PAPERS = [
-    ("starlink-monitor-case-study", 11, False),
-    ("starlink-monitor-summary", 10.5, True),
+    ("starlink-monitor-case-study", 11, False, 6.0),
+    ("starlink-monitor-summary", 10.5, True, 4.8),
 ]
 
 LINK_BLUE = RGBColor(0x1A, 0x5F, 0xB4)
@@ -87,7 +90,7 @@ def heading(doc, text, level):
     return p
 
 
-def convert(md_path, docx_path, body_pt=11, compact=False):
+def convert(md_path, docx_path, body_pt=11, compact=False, fig_width=6.0):
     md_path, docx_path = Path(md_path), Path(docx_path)
     lines = md_path.read_text(encoding="utf-8").split("\n")
     doc = Document()
@@ -98,7 +101,7 @@ def convert(md_path, docx_path, body_pt=11, compact=False):
     style.paragraph_format.line_spacing = 1.0 if compact else 1.12
     sec = doc.sections[0]
     sec.page_width, sec.page_height = Inches(8.5), Inches(11)
-    margin = Inches(0.85 if compact else 1.0)
+    margin = Inches(0.75 if compact else 1.0)
     sec.top_margin = sec.bottom_margin = margin
     sec.left_margin = sec.right_margin = margin
 
@@ -118,7 +121,7 @@ def convert(md_path, docx_path, body_pt=11, compact=False):
             img = md_path.parent / im.group(2)
             if not img.exists():
                 sys.exit(f"{md_path.name}: figure not found: {img}")
-            doc.add_picture(str(img), width=Inches(6.0))
+            doc.add_picture(str(img), width=Inches(fig_width))
             doc.paragraphs[-1].alignment = WD_ALIGN_PARAGRAPH.CENTER
             i += 1
             continue
@@ -201,8 +204,9 @@ def deterministic_bytes(doc):
 
 
 def main():
-    for stem, body_pt, compact in PAPERS:
-        convert(DOCS / f"{stem}.md", DOCS / f"{stem}.docx", body_pt=body_pt, compact=compact)
+    for stem, body_pt, compact, fig_width in PAPERS:
+        convert(DOCS / f"{stem}.md", DOCS / f"{stem}.docx", body_pt=body_pt,
+                compact=compact, fig_width=fig_width)
 
 
 if __name__ == "__main__":
